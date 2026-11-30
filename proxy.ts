@@ -20,7 +20,7 @@ const SJOBERG_API = [/^\/api\/audiobook-sjoberg\//, /^\/api\/sjoberg-portal\//];
 const SJOBERG_HOST = "sjoberg.saltwaves.studio";
 const OD_HOST = "opendoors.saltwaves.studio";
 const OD_PAGE = "/tools/opendoors";
-const OD_OPEN = ["/tools/opendoors/invite", "/api/opendoors-invite", "/api/opendoors-health"];
+const OD_OPEN = ["/tools/opendoors/invite", "/api/opendoors-invite", "/api/opendoors-health", "/api/opendoors-archive-health"];
 const SJOBERG_ALLOWED = [SJOBERG_PAGE, "/api/audiobook-sjoberg", "/api/sjoberg-portal", "/api/sjoberg-lamna", "/api/sjoberg-health", "/api/studio-invite", "/_next"];
 const notFound = () => new NextResponse("Not found", { status: 404, headers: { "cache-control": "no-store" } }); // så Cloudflare inte cachar 404:or
 const under = (path: string, list: string[]) => list.some(p => path === p || path.startsWith(p + "/"));
@@ -41,10 +41,11 @@ export function proxy(req: NextRequest) {
   const host = (req.headers.get("host") || "").split(":")[0].toLowerCase();
   const sjHost = host === SJOBERG_HOST;
   const odPage = path === OD_PAGE || path.startsWith(OD_PAGE + "/");
-  const odApi = path === "/api/opendoors" || path.startsWith("/api/opendoors/") || path === "/api/opendoors-invite" || path === "/api/opendoors-health";
+  const odHealth = path === "/api/opendoors-health" || path === "/api/opendoors-archive-health";
+  const odApi = path === "/api/opendoors" || path.startsWith("/api/opendoors/") || path === "/api/opendoors-invite" || odHealth;
   const odOpen = OD_OPEN.some(p => path === p || path.startsWith(p + "/"));
   // Open Doors-test: gate when the dedicated invite file is set. Localhost without Cloudflare is open for Marcus.
-  if (odPage || (odApi && path !== "/api/opendoors-health")) {
+  if (odPage || (odApi && !odHealth)) {
     if (opendoorsInviteFile() && !odOpen) {
       const viaCf = req.headers.has("cf-connecting-ip") || req.headers.has("cf-ray");
       const local = !viaCf && LOCAL_HOSTS.has(host);
