@@ -266,7 +266,7 @@ export default function StudioV1() {
   const ok = (v: number | null | undefined, lo: number, hi: number) => v !== null && v !== undefined && v >= lo && v <= hi;
   const levelOk = spec && prediction ? ok(prediction.level, spec.target - (spec.tolerance ?? 0.5), spec.target + (spec.tolerance ?? 0.5)) : false;
   const tpOk = spec && prediction ? prediction.truePeak <= spec.peak_max : false;
-  const noiseOk = spec && prediction ? prediction.noise !== null && prediction.noise <= spec.noise_max : false;
+  const noiseOk = spec && prediction ? prediction.noise !== null && Math.round(prediction.noise * 10) / 10 <= (spec.noise_pass_max ?? spec.noise_max) : false; // krav ≤ −80, godkänt ned till −79,0 (samma regel som backendens checks)
 
   return <main className="ab-studio st">
     <header className="ab-header"><Wordmark href="/tools/audiobook" /><span className="ab-badge">SALTWAVES STUDIO · V1</span></header>

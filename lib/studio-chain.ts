@@ -11,7 +11,7 @@ export type Params = {
   declick: boolean;
   dfn: boolean;
 };
-export type Spec = { id: string; label: string; metric: "lufs" | "rms"; target: number; tolerance?: number; range?: [number, number]; peak_kind: "tp" | "sample"; peak_max: number; noise_max: number; note?: string; source?: string };
+export type Spec = { id: string; label: string; metric: "lufs" | "rms"; target: number; tolerance?: number; range?: [number, number]; peak_kind: "tp" | "sample"; peak_max: number; noise_max: number; noise_pass_max?: number; note?: string; source?: string };
 
 const BUTTERWORTH_DB = -3.0103; // Web Audio: Q för low/highpass anges i dB
 const PREDELAY = 0.006; // DynamicsCompressor lookahead i Chrome/Safari
