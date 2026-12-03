@@ -1,6 +1,6 @@
 // Sjöberg-portalens API (bakom invite-skyddet i proxy.ts, scope "sjoberg"). Bara vitlistade anrop; svaren innehåller bara det portalen visar.
 import { NextRequest } from "next/server";
-import { BUCKET, RETENTION_DAYS, SJ_FOLDER, TENANT, archiveMaster, extOf, createChapter, parseChapter, db, fail, hashToken, isUuid, newToken, noStore, purgeExpired, refresh, reportCsv, tusGrant, tusPathOk, zipName, type Check } from "@/lib/sjoberg-portal";
+import { BUCKET, RETENTION_DAYS, SJ_FOLDER, TENANT, archiveMaster, extOf, createChapter, parseChapter, remeasureChapter, db, fail, hashToken, isUuid, newToken, noStore, purgeExpired, refresh, reportCsv, tusGrant, tusPathOk, zipName, type Check } from "@/lib/sjoberg-portal";
 import { zipStream } from "@/lib/zip-stream";
 import { STORAGE_WARN_BYTES, isAdmin, logEvent, storageBytes, whoFrom } from "@/lib/sjoberg-events";
 
@@ -99,7 +99,12 @@ async function handle(req: NextRequest, ctx: { params: Promise<{ path: string[] 
       if (p.length === 3 && p[2] === "chapters" && m === "POST") {
         const x = await body(); const path = str(x.path, 200);
         if (!tusPathOk(SJ_FOLDER, path)) return fail("Ogiltig uppladdning.");
-        const c = await createChapter(b.id, "sjoberg", path, str(x.filename, 255) || "kapitel.wav", null);
+        let pick: { number?: number; name?: string } | undefined;
+        if (x.number !== undefined && x.number !== "") { const n = Math.round(Number(x.number)); if (!(n >= 0 && n <= 9999)) return fail("Ogiltigt kapitelnummer."); pick = { number: n, name: str(x.name, 200) || undefined }; }
+        else if (x.name !== undefined) pick = { name: str(x.name, 200) || undefined };
+        let c;
+        try { c = await createChapter(b.id, "sjoberg", path, str(x.filename, 255) || "kapitel.wav", null, pick); }
+        catch (e) { const u = (e as { user?: string; conflict?: boolean }); if (u.conflict && u.user) return fail(u.user, 409); throw e; }
         void logEvent(who, "master_start", { book: b.id, chapter: c.id }, { via: "portal" });
         return Response.json({ id: c.id, number: c.number, name: c.name }, { headers: noStore });
       }
@@ -147,6 +152,10 @@ async function handle(req: NextRequest, ctx: { params: Promise<{ path: string[] 
         if (x.name !== undefined) { const n = str(x.name, 200); if (!n) return fail("Ange ett kapitelnamn."); patch.name = n; }
         if (x.number !== undefined) { const n = Math.round(Number(x.number)); if (!(n >= 0 && n <= 9999)) return fail("Ogiltigt kapitelnummer."); patch.number = n; }
         await sb.from("sjoberg_chapters").update(patch).eq("id", c.id); return Response.json({ ok: true }, { headers: noStore });
+      }
+      if (p.length === 3 && p[2] === "matom" && m === "POST") {
+        try { const r = await remeasureChapter(c.id); return Response.json({ status: r.status, checks: r.checks }, { headers: noStore }); }
+        catch (e) { const u = e as { user?: string; status?: number }; if (u.user) return fail(u.user, u.status || 409); throw e; }
       }
       if (p.length === 2 && m === "DELETE") {
         const x = await body(); const typed = norm(x.confirm);

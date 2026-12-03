@@ -5,6 +5,7 @@ import "server-only";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createClient } from "@supabase/supabase-js";
 import { logEvent, notifyChapter } from "@/lib/sjoberg-events";
+import { conflictText, parseChapter, planSlot, remeasureStatus, resetPatch } from "@/lib/sjoberg-chapter";
 
 export const BUCKET = "audiobook-private";
 export const TENANT = "sjoberg";
@@ -51,17 +52,8 @@ export async function tusGrant(folder: string, filename: string, size: number) {
 }
 export const tusPathOk = (folder: string, path: string) => new RegExp(`^studio/${folder}/${UUID}\\.(wav|mp3|m4a|aif|aiff|flac)$`).test(path);
 
-// ---------- kapitelnummer och namn från filnamnet ----------
-export function parseChapter(filename: string, next: number) {
-  const stem = filename.replace(/\.[^.]+$/, "").trim();
-  const kap = stem.match(/(?:kap(?:itel)?|chapter|ch)[\s._#-]*(\d{1,4})/i);
-  const nums = [...stem.matchAll(/\d{1,4}/g)];
-  const hit = kap ? { n: Number(kap[1]), at: kap.index!, len: kap[0].length } : nums.length ? { n: Number(nums[nums.length - 1][0]), at: nums[nums.length - 1].index!, len: nums[nums.length - 1][0].length } : null;
-  const number = hit ? hit.n : next;
-  let name = hit ? (stem.slice(0, hit.at) + " " + stem.slice(hit.at + hit.len)) : stem;
-  name = name.replace(/[_#]+/g, " ").replace(/\s*[-–.]\s*$/g, "").replace(/^\s*[-–.]\s*/g, "").replace(/\s+/g, " ").trim();
-  return { number, name: (name || `Kapitel ${number}`).slice(0, 200) };
-}
+// kapitelnummer/namn ur filnamn och platsval för nya uppladdningar: se lib/sjoberg-chapter.ts (ren logik, testad)
+export { parseChapter };
 
 // ---------- spec-punkter (egen text, aldrig backendens) ----------
 export type Check = { id: "loudness" | "peak" | "noise" | "format"; label: string; value: number | string | null; unit: string; requirement: string; pass: boolean };
@@ -108,14 +100,34 @@ const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 async function setCh(id: string, patch: Record<string, unknown>) { await db().from("sjoberg_chapters").update({ ...patch, updated_at: new Date().toISOString() }).eq("id", id); }
 const finalPath = (c: Pick<Chapter, "book_id" | "id">, ext: string) => `${SJ_FOLDER}/${c.book_id}/${c.id}.${ext}`;
 
-export async function createChapter(bookId: string, source: Chapter["source"], tusPath: string, filename: string, linkId: string | null) {
+type ChapterRow = Record<string, unknown>;
+// Ny fil för kapitelnummer N: ersätter ett underkänt/felat kapitel med samma nummer (samma rad, ny mastring), så det inte
+// blir flera röda rader. Ett godkänt eller pågående kapitel ersätts aldrig tyst: onConflict "throw" ger 409 med förklaring,
+// "insert" (producentlänkar, som inte väljer nummer) behåller gamla beteendet med en ny rad.
+async function claimSlot(bookId: string, number: number, fields: { name: string; original_filename: string; source: Chapter["source"]; link_id: string | null }, onConflict: "throw" | "insert") {
+  const sb = db();
+  const { data: rows } = await sb.from("sjoberg_chapters").select("id, number, status, created_at, storage_path").eq("book_id", bookId).eq("number", number);
+  const plan = planSlot((rows || []) as { id: string; number: number; status: string; created_at: string }[], number);
+  if (plan.action === "conflict" && onConflict === "throw") throw Object.assign(new Error("conflict"), { user: conflictText(plan.reason, number), conflict: true });
+  if (plan.action === "replace") {
+    const old = (rows || []).find(r => r.id === plan.row.id) as { id: string; storage_path: string | null };
+    if (old.storage_path) await sb.storage.from(BUCKET).remove([old.storage_path]).catch(() => {}); // gammal (underkänd) master
+    const { data, error } = await sb.from("sjoberg_chapters").update(resetPatch(fields)).eq("id", old.id).in("status", ["rejected", "failed"]).select("*").single();
+    if (!error && data) return data as Chapter;
+  }
+  const { data, error } = await sb.from("sjoberg_chapters").insert({ book_id: bookId, number, ...fields, status: "processing" } as ChapterRow).select("*").single();
+  if (error || !data) throw new Error("insert");
+  return data as Chapter;
+}
+
+export async function createChapter(bookId: string, source: Chapter["source"], tusPath: string, filename: string, linkId: string | null, pick?: { number?: number; name?: string }) {
   const sb = db();
   const { data: rows } = await sb.from("sjoberg_chapters").select("number").eq("book_id", bookId).order("number", { ascending: false }).limit(1);
-  const { number, name } = parseChapter(filename, (rows?.[0]?.number ?? 0) + 1);
-  const { data, error } = await sb.from("sjoberg_chapters").insert({ book_id: bookId, number, name, original_filename: filename.slice(0, 255), source, link_id: linkId, status: "processing" }).select("*").single();
-  if (error || !data) throw new Error("insert");
-  void run(data as Chapter, tusPath);
-  return data as Chapter;
+  const guess = parseChapter(filename, (rows?.[0]?.number ?? 0) + 1);
+  const number = pick?.number ?? guess.number, name = (pick?.name || guess.name).slice(0, 200);
+  const data = await claimSlot(bookId, number, { name, original_filename: filename.slice(0, 255), source, link_id: linkId }, source === "sjoberg" ? "throw" : "insert");
+  void run(data, tusPath);
+  return data;
 }
 
 // Mastringssidan: hela kapitlet är redan inläst (och ev. mastrat) i backend. Samma väg som portalens kapitel
@@ -133,9 +145,11 @@ async function archiveMasterOnce(bookId: string, upload: string, job: string, fi
   // Samma mastring sparas bara en gång (dubbelklick / omförsök).
   const { data: dup } = await db().from("sjoberg_chapters").select("*").eq("book_id", bookId).eq("backend_job", job).neq("status", "failed").limit(1).maybeSingle();
   if (dup) return dup as Chapter;
-  const { data, error } = await db().from("sjoberg_chapters").insert({ book_id: bookId, number, name: name.slice(0, 200), original_filename: filename.slice(0, 255), source: "sjoberg", link_id: null, status: "processing", backend_upload: upload, backend_job: job, duration_s: duration }).select("*").single();
-  if (error || !data) throw new Error("insert");
-  const c = data as Chapter; inflight.add(c.id);
+  const row = await claimSlot(bookId, number, { name: name.slice(0, 200), original_filename: filename.slice(0, 255), source: "sjoberg", link_id: null }, "throw");
+  const patch = { backend_upload: upload, backend_job: job, duration_s: duration };
+  await setCh(row.id, patch);
+  const data = { ...row, ...patch } as Chapter;
+  const c = data; inflight.add(c.id);
   void finishMaster(c).catch(async e => setCh(c.id, { status: "failed", error: (e as { user?: string }).user || "Mastern kunde inte sparas. Mastra kapitlet igen." })).finally(() => inflight.delete(c.id));
   return c;
 }
@@ -256,4 +270,25 @@ export function reportCsv(book: { title: string; narrator: string; isbn: string 
     "", q("Krav: ljudnivå −17,5 LUFS ±0,5 · true peak ≤ −3,0 dBTP · brusgolv i pauser (median) ≤ −80 dBFS · 44,1 kHz / 16 bit / mono"),
   ];
   return "\ufeff" + lines.join("\r\n") + "\r\n";
+}
+
+// Mät om: ett underkänt eget kapitel mäts på nytt mot nuvarande spec utan ny uppladdning (mastern ligger kvar i backenden).
+// Klarar det specen blir det godkänt; annars står det kvar som underkänt med nya värden.
+export async function remeasureChapter(id: string): Promise<{ status: "approved" | "rejected"; checks: Check[] | null }> {
+  const sb = db();
+  const { data: c } = await sb.from("sjoberg_chapters").select("*").eq("id", id).maybeSingle();
+  const ch = c as (Chapter & { storage_path: string | null }) | null;
+  if (!ch) throw Object.assign(new Error("none"), { user: "Kapitlet hittades inte.", status: 404 });
+  if (ch.status !== "rejected") throw Object.assign(new Error("state"), { user: "Bara underkända kapitel kan mätas om.", status: 409 });
+  if (ch.source !== "sjoberg" || !ch.backend_upload || !ch.storage_path) throw Object.assign(new Error("source"), { user: "Det här kapitlet kan inte mätas om. Ladda upp filen igen.", status: 409 });
+  const { data: others } = await sb.from("sjoberg_chapters").select("id").eq("book_id", ch.book_id).eq("number", ch.number).eq("status", "approved").neq("id", ch.id).limit(1);
+  if (others?.length) throw Object.assign(new Error("dup"), { user: conflictText("approved", ch.number), status: 409 });
+  const r = await backend(`${ch.backend_upload}/measure?source=master`, { method: "POST" }, 300000).catch(() => null);
+  if (!r || r.status === 404) throw Object.assign(new Error("gone"), { user: "Den mastrade filen finns inte kvar för omätning. Ladda upp filen igen.", status: 409 });
+  if (!r.ok) throw Object.assign(new Error("measure"), { user: "Mätningen misslyckades. Försök igen.", status: 502 });
+  const checks = specChecks({ ...(await r.json()), sample_rate: 44100, channels: 1, subtype: "PCM_16" });
+  const status = remeasureStatus(checks);
+  await setCh(ch.id, { status, checks, error: null });
+  void logEvent("portal", "chapter_saved", { book: ch.book_id, chapter: ch.id }, { pass: status === "approved", via: "mät om" }); // action-listan i DB tillåter inte ny typ
+  return { status, checks };
 }

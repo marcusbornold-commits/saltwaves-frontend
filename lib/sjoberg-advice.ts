@@ -15,6 +15,7 @@ export function adviceLine(c: AdviceCheck): string {
   else if (c.id === "peak") fix = "Sänk toppnivån med en limiter (true peak-tak −3,0 dBTP).";
   else if (c.id === "noise") fix = "Sänk bruset i pauserna, till exempel med brusreducering eller en gate.";
   else if (c.id === "format") fix = "Exportera som WAV 44,1 kHz, 16 bit, mono.";
+  if (c.id === "noise") return `${c.label} ${v} – krav max −80 dBFS, godkänt upp till −79,0 dBFS. ${fix}`.trim();
   return `${c.label} ${v} – krav ${req}. ${fix}`.trim();
 }
 export const adviceLines = (checks: AdviceCheck[] | null | undefined) => (checks || []).filter(c => !c.pass).map(adviceLine);
